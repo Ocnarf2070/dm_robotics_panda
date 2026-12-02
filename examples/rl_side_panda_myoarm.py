@@ -9,8 +9,12 @@ import gymnasium as gym
 from gymnasium.spaces import Box
 from stable_baselines3.common.noise import NormalActionNoise
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../")))
+from datetime import datetime
+
+sys.path.append(os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "../../")))
 from rl_spin_decoupler.spindecoupler import RLSide
+
 
 # Custom callback to save the replay buffer
 class SaveReplayBufferCallback(BaseCallback):
@@ -29,6 +33,29 @@ class SaveReplayBufferCallback(BaseCallback):
                 print(f"[Replay Buffer] Saved to: {full_path}")
         return True
 
+
+class RoundActionByStepSizeWrapper(gym.ActionWrapper):
+    def __init__(self, env: gym.Env, action_idx: int, step: float = 0.1):
+        super().__init__(env)
+        self.action_idx = action_idx
+        self.step_size = step
+
+    def action(self, act: np.ndarray) -> np.ndarray:
+        # Copy the array to avoid mutating the buffer in-place
+        modified_act = np.array(act, copy=True)
+
+        # Round only the target index to the nearest frame increment
+        raw_val = modified_act[self.action_idx]
+        rounded_val = np.round(raw_val / self.step_size) * self.step_size
+
+        # Clip back to the action space bounds to prevent floating-point overflow
+        low = self.action_space.low[self.action_idx]
+        high = self.action_space.high[self.action_idx]
+        modified_act[self.action_idx] = np.clip(rounded_val, low, high)
+
+        return modified_act
+
+
 class CustomEnv(gym.Env):
     def __init__(self, port: int):
         super(CustomEnv, self).__init__()
@@ -42,15 +69,22 @@ class CustomEnv(gym.Env):
         - End effector distance to ideal position: X [12], Y[13], Z [14]
         - Euclidean distance between end effector position and ideal trajectory position. [15]
         - Vector formed by step t and t+1 trajectory points (axis X,Y,Z). [16, 17, 18]
+        - Time consumed by the execution of the action normalized. [19]
+        - How completed has been the execution. [20] 
         The observation space is a Box with shape (19,) and dtype float32.
         """
-        self.observation_space = Box(low=-np.inf, high=np.inf, shape=(19,), dtype=np.float32)
-        # The action space are the Cartesian Velocities (3-translations, 3-rotations)
+        self.observation_space = Box(
+            low=-np.inf, high=np.inf, shape=(21,), dtype=np.float32)
+        # The action space are the Cartesian Velocities (3-translations, 3-rotations) and the time to execute the action (timestep(secs))
         self.lineal_vel = 0.25
         self.angular_vel = 0.25
-        low_ap_limits = np.array([-self.lineal_vel, -self.lineal_vel, -self.lineal_vel, -self.angular_vel, -self.angular_vel, -self.angular_vel], dtype=np.float32)
-        up_ap_limits = np.array([self.lineal_vel, self.lineal_vel, self.lineal_vel, self.angular_vel, self.angular_vel, self.angular_vel], dtype=np.float32)
-        self.action_space = Box(low=low_ap_limits, high=up_ap_limits, shape=(6,), dtype=np.float32)
+        self.timestep_action = {'low': 0.1, 'high': 1.5}
+        low_ap_limits = np.array([-self.lineal_vel, -self.lineal_vel, -self.lineal_vel, -self.angular_vel, -
+                                 self.angular_vel, -self.angular_vel, self.timestep_action['low']], dtype=np.float32)
+        up_ap_limits = np.array([self.lineal_vel, self.lineal_vel, self.lineal_vel, self.angular_vel,
+                                self.angular_vel, self.angular_vel, self.timestep_action['high']], dtype=np.float32)
+        self.action_space = Box(
+            low=low_ap_limits, high=up_ap_limits, shape=(7,), dtype=np.float32)
         # Set the maximum number of steps per episode
         self.max_episode_time = 180.0  # seconds
         self.episode_time_counter = 0.0
@@ -83,8 +117,8 @@ class CustomEnv(gym.Env):
                 print(f"Error in communication descrption: {e}")
         print(f"Elapsed time for reset: {time.time() - t:.5f} s")
         self.last_time = time.time()
-        # print(f"SB-Side:\tObservation received after reset:{obs}\n")
-        return np.array(list(obs.values()), dtype=np.float32), {}
+        print(f"SB-Side:\tObservation received after reset:", obs)
+        return np.array(list(obs[0].values()), dtype=np.float32), {}
 
     def format_actions(self, actions: np.ndarray) -> dict:
         """
@@ -94,12 +128,13 @@ class CustomEnv(gym.Env):
         Returns:
             act (dict): Formatted actions dictionary to be sent to the agent side.
         """
-        # Actions are Cartesian velocities (3-translations, 3-rotations)
+        # Actions are Cartesian velocities (3-translations, 3-rotations) and the time to execute the action (timestep(secs))
         vel_cart = ["Vx", "Vy", "Vz", "roll", "pitch", "yaw"]
         act = {}
         for i, v in enumerate(vel_cart):
-            act.update({v : actions[i]})
+            act.update({v: actions[i]})
         act.update({"noused" : 0.0})
+        act.update({"timestep": actions[-1]})
         return act
 
     def calculate_reward(self, obs: np.ndarray) -> float:
@@ -122,8 +157,11 @@ class CustomEnv(gym.Env):
 
         # Position: positive reward with exponential shaping
         # Value between 0 and 10, higher the nearest to the point
-        eud = obs[15]
-        rw_dist = 10.0 * np.exp(-gain_pos * eud)
+        eud = obs[15] 
+        quality = np.exp(-gain_pos * eud)
+        rw_dist = 8 * quality
+        if eud == 1.0:
+            rw_dist -= 6
 
         # Penalty for lineal vel
         max_vel = np.array([1.0, 1.0, 1.0])
@@ -135,23 +173,52 @@ class CustomEnv(gym.Env):
         norm_angular_vel = np.linalg.norm(obs[9:12])
         rw_angular_vel = gain_vel * (norm_angular_vel/norm_max_vel)
 
+        #Penalty for drifting
+        rw_position_dir = 0.0
+        rw_motion_dir = 0.0
+        follow_vector = obs[16:19]
+        dist = obs[12:15]
+        norm_dist = np.linalg.norm(dist)
+        if norm_dist > 1e-6:
+            error_dir = dist / norm_dist
+            rw_position_dir = np.dot(error_dir, follow_vector)
+        if norm_lineal_vel > 1e-6:
+            vel_dir = obs[6:9] / norm_lineal_vel
+            rw_motion_dir = np.dot(vel_dir, follow_vector)
+
+        rw_position_dir *= 1
+        rw_motion_dir *= 1.5
+
         # High penalty for force-torque threshold exceed
         rw_safety = 0.0
-        force_check = np.any(np.abs(obs[0:3]) >= (force_threshold/self.max_force_threshold))
-        torque_check = np.any(np.abs(obs[3:6]) >= (torque_threshold/self.max_torque_threshold))
+        force_check = np.any(np.abs(obs[0:3]) >= (
+            force_threshold/self.max_force_threshold))
+        torque_check = np.any(np.abs(obs[3:6]) >= (
+            torque_threshold/self.max_torque_threshold))
+
+        force_max, torque_max = [max(abs(np.abs(obs[0:3]))), max(abs(np.abs(obs[3:6])))]
+        rw_safety = 3.0 * (force_max**4+torque_max**4)
+
         if force_check or torque_check:
             rw_safety = 10.0
-        
+
+        tau_norm = obs[19]
+        rw_duration = 0.5 * quality * tau_norm
+
         # Calculate total reward
-        total_rw = rw_dist - rw_lineal_vel - rw_angular_vel - rw_safety
+        total_rw = rw_dist + rw_position_dir + rw_motion_dir + rw_duration - rw_lineal_vel - rw_angular_vel - rw_safety
+
 
         # SAC works better with normalization
         total_rw = np.clip(total_rw, -10.0, 10.0)
 
-        print(f"\n\nrw_dist={rw_dist:.2f}\n" 
-            f"rw_safety={-rw_safety:.2f}\n"
-            f"rw_lineal_vel={-rw_lineal_vel:.2f}\n"
-            f"rw_angular_vel={-rw_angular_vel:.2f}\n")
+        print(f"\n\nrw_dist={rw_dist:.2f}\n"
+              f"rw_safety={-rw_safety:.2f}\n"
+              f"rw_lineal_vel={-rw_lineal_vel:.2f}\n"
+              f"rw_angular_vel={-rw_angular_vel:.2f}\n"
+              f"rw_position_dir={rw_position_dir:.2f}\n"
+              f"rw_motion_dir={rw_motion_dir:.2f}\n"
+              f"rw_duration={rw_duration:.2f}\n")
         print(f"Generated Reward: [{total_rw:.2f}]")
         return total_rw
 
@@ -169,17 +236,21 @@ class CustomEnv(gym.Env):
         done = False
         truncated = False
         # Check force and torque thresholds
-        force_check = np.any(np.abs(obs[0:3]) >= (self.max_force_threshold/self.max_force_threshold))
-        torque_check = np.any(np.abs(obs[3:6]) >= (self.max_torque_threshold/self.max_torque_threshold))
+        force_check = np.any(np.abs(obs[0:3]) >= (
+            self.max_force_threshold/self.max_force_threshold))
+        torque_check = np.any(np.abs(obs[3:6]) >= (
+            self.max_torque_threshold/self.max_torque_threshold))
         if force_check or torque_check:
             print("\n\nSending DONE to Agent Side")
-            print(f"Episode finished after {self.episode_time_counter:.2f} s\n")
+            print(
+                f"Episode finished after {self.episode_time_counter:.2f} s\n")
             done = True
             self.episode_time_counter = 0
         # Check trajectory time limit
         if self.episode_time_counter >= self.max_episode_time:
             print("\n\nSending TRUNCATED to Agent Side")
-            print(f"Episode truncated after {self.episode_time_counter:.2f} s\n")
+            print(
+                f"Episode truncated after {self.episode_time_counter:.2f} s\n")
             truncated = True
             self.episode_time_counter = 0
         return truncated, done
@@ -200,7 +271,10 @@ class CustomEnv(gym.Env):
         action_dict = self.format_actions(action)
         # print(action_dict)
         # Get observations dict from agent and send actions dict
-        lat, obs, _ = self.baselines_side.stepSendActGetObs(action_dict, timeout=300.0)
+        print(f"{datetime.now()}\t| Expected duration of action: ",
+              action_dict["timestep"])
+        lat, obs, _, _ = self.baselines_side.stepSendActGetObs(
+            action_dict, timeout=300.0)
         self.episode_time_counter += lat
         print("--"*30)
         print(f"Step Elapsed REAL time: {time.time() - self.last_time:.5f} s")
@@ -212,50 +286,69 @@ class CustomEnv(gym.Env):
         obs_array = np.array(list(obs.values()), dtype=np.float32)
         # Check end episode conditions
         truncated, done = self.end_episode(obs_array)
-        # Calculate reward based on observations 
+        # Calculate reward based on observations
         reward = self.calculate_reward(obs_array)
+        
         print("--"*30)
         return obs_array, reward, done, truncated, {}
 
+    def close(self):
+        """
+        Close the environment and clean up resources.
+        """
+        print("Closing environment...")
+        self.baselines_side.stepExpFinished(timeout=300.0)
+        print("Closed environment")
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("-p", "--port", type=int, help="Sockets port communication")
+    parser.add_argument("-p", "--port", type=int,
+                        help="Sockets port communication")
     parser.add_argument("-n", "--name", type=str, help="Checkpoint name")
+    parser.add_argument("-m", "--max_step", type=int, default=1e9,
+                        help="Maximum number of steps (default: 1e9)")
+
     args = parser.parse_args()
 
     if args.port is None or args.name is None:
         import sys
         print("Error: Port number and checkpoint name are required.\n Use -p and -n flags to provide them.")
         sys.exit(1)
-    
+
     # Get script dir for relative path settings
     script_dir = os.path.dirname(os.path.abspath(__file__))
     checkpoints_path = os.path.join(script_dir, "../../checkpoints")
     tensorboard_log_path = os.path.join(script_dir, "../../train_logs")
-    
+
     # Create custom enviroment
     env = CustomEnv(port=args.port)
+    env = RoundActionByStepSizeWrapper(env, action_idx=-1)
 
     # Uncomment the next line to use action noise
     # Some Gaussian noise on acctions for safer sim-world transfer
-    # n_actions = env.action_space.shape[-1]
-    # action_noise = NormalActionNoise(mean=np.zeros(n_actions), sigma=0.1 * np.ones(n_actions))
+    n_actions = env.action_space.shape[-1]
+    sigma = 0.1 * np.ones(n_actions)
+    sigma[-1] = 0  # No noise for the timestep action
+    action_noise = NormalActionNoise(mean=np.zeros(n_actions), sigma=sigma)
 
     model = SAC("MlpPolicy", env,
-                learning_rate=0.0005, #0.0003 0.001
+                learning_rate=0.0005,  # 0.0003 0.001
                 learning_starts=100,
-                batch_size = 256,
+                batch_size=256,
                 gamma=0.9999,
                 train_freq=(1, "step"),
                 gradient_steps=1,
-                #action_noise=action_noise,  
+                action_noise=action_noise,
                 verbose=1,
                 tensorboard_log=tensorboard_log_path)
 
     name_prefix = args.name
-    print(f"Training with checkpoint name: {name_prefix}, results will be saved in: {checkpoints_path}")
+    print(
+        f"Training with checkpoint name: {name_prefix}, results will be saved in: {checkpoints_path}")
     # Train the model
-    callback_max_ep = StopTrainingOnMaxEpisodes(max_episodes=5e6, verbose=1)
+    callback_max_ep = StopTrainingOnMaxEpisodes(
+        max_episodes=int(args.max_step), verbose=1)
     pb_callback = ProgressBarCallback()
     checkpoint_callback = CheckpointCallback(
         save_freq=50000,  # save model every 50k steps
@@ -264,15 +357,19 @@ def main():
     )
     replay_buffer_callback = SaveReplayBufferCallback(
         save_freq=250_000,
-        save_path=checkpoints_path,  
+        save_path=checkpoints_path,
         name_prefix=name_prefix,
         verbose=1
     )
-    callbacks = CallbackList([pb_callback, callback_max_ep, checkpoint_callback, replay_buffer_callback])
-    model.learn(int(1e10), callback=callbacks)
+    callbacks = CallbackList(
+        [pb_callback, callback_max_ep, checkpoint_callback, replay_buffer_callback])
+    model.learn(int(args.max_step), callback=callbacks)
 
     # Save the resulting model
     model.save(name_prefix + "_final_model")
+
+    env.close()
+
 
 if __name__ == "__main__":
     main()
