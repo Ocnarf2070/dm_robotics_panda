@@ -18,7 +18,7 @@ def plot_trajectory(model, ts="0.1"):
     flag_act = []
     file_model = files_path + f"panda_traj_{model}_ts_{ts}.csv"
 
-    df_model = pd.read_csv(file_model, names=['x','y','z','time','flag'])
+    df_model = pd.read_csv(file_model, names=['x','y','z','time','flag', 'a_t', 'a_t_r','corner_value'])
     posX = df_model.x.to_numpy()
     posY = df_model.y.to_numpy()
     try:

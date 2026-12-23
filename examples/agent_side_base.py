@@ -80,7 +80,7 @@ class BaseAgent(ABC):
         self.max_vel = 0.25
         self.max_force_threshold = 25
         self.max_torque_threshold = 55
-        self.max_dist = 0.15
+        self.max_dist = 0.075
         # Environment and joint names
         self.env = env
         self.joint_names = joint_names
@@ -286,6 +286,8 @@ class BaseAgent(ABC):
             r = 0.07  # Circumscribed circle radius
             num_sides = 5
             points_per_side = 24  # 120 total points / 5 sides
+            self.__cycles = points_per_side
+
             total_vertices = []
             center_x, center_y = posX, posY - r
 
@@ -316,6 +318,7 @@ class BaseAgent(ABC):
             r = 0.07  # Circumscribed circle radius
             num_sides = 5
             points_per_side = 24  # 120 total points / 5 sides
+            self.__cycles = points_per_side
             total_vertices = []
             center_x, center_y = posX, posY - r
 
@@ -369,42 +372,61 @@ class BaseAgent(ABC):
         """
 
         # Normalize values
-        force = np.clip((force/self.max_force_threshold), -1.0, 1.0)
-        torque = np.clip((torque/self.max_torque_threshold), -1.0, 1.0)
-        vel_ef = np.clip((vel_ef/self.max_vel), -1.0, 1.0)
-        dist = np.clip((dist/self.max_dist), -1.0, 1.0)
-        eu_dist = np.clip((eu_dist/self.max_dist), -1.0, 1.0)
+        force = np.atleast_2d(np.clip(np.stack(force/self.max_force_threshold), -1.0, 1.0))
+        torque = np.atleast_2d(np.clip(np.stack(torque/self.max_torque_threshold), -1.0, 1.0))
+        vel_ef = np.atleast_2d(np.clip(np.stack(vel_ef/self.max_vel), -1.0, 1.0))
+        dist = np.atleast_2d(np.clip(np.stack(dist/self.max_dist), -1.0, 1.0))
+        follow_vector = np.atleast_2d(np.stack(follow_vector))
+
+        if not isinstance(eu_dist, (np.float32, np.float64)):
+            eu_dist = eu_dist.values.flatten()
+            eu_dist = np.clip(eu_dist/self.max_dist, -1.0, 1.0)
+        else:
+            eu_dist = np.clip(eu_dist/self.max_dist, -1.0, 1.0)
         tau_norm = np.clip(((tau_actual - self.limit_t_action['min'])/(self.limit_t_action['max'] - self.limit_t_action['min'])), 0.0, 1.0)
-        print(tau_norm)
         tau_completion_ratio = np.clip((tau_actual/tau_expected), 0.0, 1.0) if tau_expected > 0 else 0.0
         # Create observation dict
-        obs = {'F_wristX': force[0],
-               'F_wristY': force[1],
-               'F_wristZ': force[2],
-               'T_wristX': torque[0],
-               'T_wristY': torque[1],
-               'T_wristZ': torque[2],
-               'Vx': vel_ef[0],
-               'Vy': vel_ef[1],
-               'Vz': vel_ef[2],
-               'roll': vel_ef[3],
-               'pitch': vel_ef[4],
-               'yaw': vel_ef[5],
-               'X_dif': dist[0],
-               'Y_dif': dist[1],
-               'Z_dif': dist[2],
+        obs = {'F_wristX': force[:,0],
+               'F_wristY': force[:,1],
+               'F_wristZ': force[:,2],
+               'T_wristX': torque[:,0],
+               'T_wristY': torque[:,1],
+               'T_wristZ': torque[:,2],
+               'Vx': vel_ef[:,0],
+               'Vy': vel_ef[:,1],
+               'Vz': vel_ef[:,2],
+               'roll': vel_ef[:,3],
+               'pitch': vel_ef[:,4],
+               'yaw': vel_ef[:,5],
+               'X_dif': dist[:,0],
+               'Y_dif': dist[:,1],
+               'Z_dif': dist[:,2],
                'euclidean_dist': eu_dist,
-               'X_follow_vector': follow_vector[0],  # Already normalized
-               'Y_follow_vector': follow_vector[1],
-               'Z_follow_vector': follow_vector[2],
+               'X_follow_vector': follow_vector[:,0],  # Already normalized
+               'Y_follow_vector': follow_vector[:,1],
+               'Z_follow_vector': follow_vector[:,2],
                'tau_norm': tau_norm,
-               'tau_completion_ratio': tau_completion_ratio}
+               'tau_completion_ratio': tau_completion_ratio
+               #'follow_vectors_trajectory': self.__list_trajectory_vectors()
+               }
         # Check Inf or NaN posible values
         invalid_value = False
         for key, value in obs.items():
-            if np.isnan(value) or np.isinf(value):
-                invalid_value = True
+            if not self.__is_finite(value):
+                print(f"Invalid observation: {key} = {value}")
         return obs, invalid_value
+
+
+    def __is_finite(self,value):
+        if isinstance(value, dict): return all(self.__is_finite(v) for v in value.values())
+        if isinstance(value, (list, tuple)): return all(self.__is_finite(v) for v in value)
+        if isinstance(value, np.ndarray):
+            if value.dtype == object: return all(self.__is_finite(v) for v in value.flat)
+            return bool(np.isfinite(value).all())
+        try:
+            return bool(np.isfinite(float(value)))
+        except (TypeError, ValueError, OverflowError):
+            return False
 
     def save_data(self, file_name, data, mode):
         """Save data to a CSV file.
@@ -416,6 +438,21 @@ class BaseAgent(ABC):
         with open(file_name, mode=mode, newline="") as file:
             writer = csv.writer(file)
             writer.writerow(data)
+
+    def __list_trajectory_vectors(self):
+        """List the trajectory vectors that indicate the direction of the trajectory at each step.
+        Returns:
+            follow_vectors_trajectory: The list of vectors that indicate the direction of the trajectory at each step.
+        """
+        follow_vectors_trajectory = []
+        for i in range(max(self.__cycles//5,3)):
+            idx = (i+self.actual_index) % self.points_traj
+            current_ideal_position = self.trajectory[idx]
+            next_ideal_position = self.trajectory[(idx+1) % self.points_traj]
+            follow_vector= next_ideal_position - current_ideal_position
+            follow_vector= follow_vector / np.linalg.norm(follow_vector)
+            follow_vectors_trajectory.append(follow_vector)
+        return follow_vectors_trajectory
 
     def __near_index(self, targer_position):
         actual_distance, _ = self.__KDtree.query(targer_position)

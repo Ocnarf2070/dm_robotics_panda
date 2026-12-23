@@ -3,6 +3,7 @@ import sys
 import argparse
 import dm_env
 import numpy as np
+import pandas as pd
 import time
 from dm_env import specs
 
@@ -36,6 +37,7 @@ class Agent(BaseAgent):
         """
         super().__init__(spec, portbaselinespart, time_step, env, joint_names)
         self.reset_time_lasted = env.physics.data.time
+        self.array_obs=[]
 
     def step(self, timestep: dm_env.TimeStep) -> np.ndarray:
         """
@@ -145,28 +147,31 @@ class Agent(BaseAgent):
         print(f"Not waiting for RL commands...")
         print("Action applied:", self.action[:-1])
         force, torque, vel_ef, dist, eu_dist, follow_vector = self.__get_current_observations(timestep, time_t)
+        self.array_obs.append([force, torque, vel_ef, dist, eu_dist, follow_vector])
         d_time = time_t - self.time_state
         if (np.round(d_time*10) >= np.round(self.timestep_action*10)):
             print(f"Sending step obs to Agent-Side...")
-            self.__send_obs(force, torque, vel_ef, dist, eu_dist, follow_vector, d_time)
+            self.__send_obs(d_time)
             
         else:
             to_terminate = self.check_status(force, torque)
             if to_terminate:
                 print(f"Early sending step obs to Agent-Side due constrains...")
-                self.__send_obs(force, torque, vel_ef, dist, eu_dist, follow_vector, d_time)
+                self.__send_obs(d_time)
 
-    def __send_obs(self, force, torque, vel_ef, dist, eu_dist, follow_vector, tau_actual):
+    def __send_obs(self, tau_actual):
         # Create observation dict
         tau_actual = np.round(tau_actual,1)
+        self.array_obs = pd.DataFrame(self.array_obs, columns=['force', 'torque', 'vel_ef', 'dist', 'eu_dist', 'follow_vector'])
         obs, invalid_value = self.format_obs(
-            force, torque, vel_ef, dist, eu_dist, follow_vector, tau_actual, self.timestep_action)
+            self.array_obs['force'], self.array_obs['torque'], self.array_obs['vel_ef'], self.array_obs['dist'], self.array_obs['eu_dist'], self.array_obs['follow_vector'], tau_actual, self.timestep_action)
         if not invalid_value:
             # RL was waiting for this; no reward is actually needed here
             self.agent_side.stepSendObs(obs)
             self._waitingforrlcommands = True
             self._observation_sent = True
             print(f"Obs sent, now waiting for RL commands\n")
+        self.array_obs = []
 
     def check_status(self, force, torque):
         force = np.clip((force/self.max_force_threshold), -1.0, 1.0)
@@ -192,7 +197,9 @@ class Agent(BaseAgent):
         timestep = self.env.reset()
         self.reset_time_lasted = 0
         vel_ef = timestep.observation['panda_tcp_vel_world']
-        while np.linalg.norm(vel_ef) > 0.02:
+        stabilized = False if np.random.rand() < 0.5 else True
+        #stabilized = False
+        while stabilized and np.linalg.norm(vel_ef) > 0.02:
             print("Robot not stabilized")
             timestep = self.env.step(np.zeros(shape=self._spec.shape, dtype=self._spec.dtype))
             vel_ef = timestep.observation['panda_tcp_vel_world']
@@ -215,7 +222,7 @@ class Agent(BaseAgent):
 
         # Create observation dict
         obs, invalid_value = self.format_obs(
-            force, torque, vel_ef, dist, eu_dist, follow_vector, 0, 0.1)
+            force, torque, vel_ef, dist, eu_dist, follow_vector, 0, 0)
         # Send observation dict
         self.agent_side.resetSendObs(obs)
         # The observation has been sent

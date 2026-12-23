@@ -60,6 +60,8 @@ class Agent(BaseAgent):
         self.next_index = 0
         self.reset_time_lasted = 0
         self.limit_t_action = {'min': 0.1, 'max': 1.5}
+        self.num_observation = self.model.observation_space.shape[0]
+        print("[Agent] Nº of observations:",self.model.observation_space.shape[0])
 
 
 
@@ -129,25 +131,58 @@ class Agent(BaseAgent):
             rw_safety = 10.0
 
         tau_norm = obs[19]
-        rw_duration = 0.5 * quality * tau_norm
+
+        rw_duration = 1.5  * tau_norm
+
+        # Cost of requesting decisions frequently.
+
+        rw_communication = 2.5 * 0.1 / max(self.timestep_action, 0.1)
 
         # Calculate total reward
-        total_rw = rw_dist + rw_position_dir + rw_motion_dir + rw_duration - rw_lineal_vel - rw_angular_vel - rw_safety
+        total_rw = rw_dist + rw_position_dir + rw_motion_dir + rw_duration - rw_lineal_vel - rw_angular_vel - rw_safety - rw_communication
+
+
+        # SAC works better with normalization
+        total_rw = np.clip(total_rw, -10.0, 10.0)
+
+        # Calculate total reward
+        total_rw = rw_dist + rw_position_dir + rw_motion_dir + rw_duration - rw_lineal_vel - rw_angular_vel - rw_safety - rw_communication
+
 
         # SAC works better with normalization
         total_rw = np.clip(total_rw, -10.0, 10.0)
 
         print(f"\n\nrw_dist={rw_dist:.2f}\n"
-                f"rw_safety={-rw_safety:.2f}\n"
-                f"rw_lineal_vel={-rw_lineal_vel:.2f}\n"
-                f"rw_angular_vel={-rw_angular_vel:.2f}\n"
-                f"rw_position_dir={rw_position_dir:.2f}\n"
-                f"rw_motion_dir={rw_motion_dir:.2f}\n"
-                f"rw_duration={rw_duration:.2f}\n")
+              f"rw_safety={-rw_safety:.2f}\n"
+              f"rw_lineal_vel={-rw_lineal_vel:.2f}\n"
+              f"rw_angular_vel={-rw_angular_vel:.2f}\n"
+              f"rw_position_dir={rw_position_dir:.2f}\n"
+              f"rw_motion_dir={rw_motion_dir:.2f}\n"
+              f"rw_duration={rw_duration:.2f}\n"
+              f"rw_communication={-rw_communication:.2f}\n")
         print(f"Generated Reward: [{total_rw:.2f}]")
         return total_rw
 
-    
+    def check_corner(self, follow_vectors_trajectory: np.ndarray) -> float:
+        """
+        Check if a corner is detected in the trajectory based on the follow vectors.
+        Args:
+            follow_vectors_trajectory (np.ndarray): The list of vectors that indicate the direction of the trajectory at each step.
+        Returns:
+            float: Returns normalized value indicating how steep the corner is, otherwise returns 0.
+        """
+        if follow_vectors_trajectory is None: return 0
+        v = np.asarray(follow_vectors_trajectory, dtype=np.float64)
+        norms = np.linalg.norm(v, axis=1)
+        v = v[norms > 1e-8]
+        if len(v) < 2:
+            return 0.0
+
+        v=v/np.linalg.norm(v,axis=1,keepdims=True)
+        corner_value = np.linalg.norm(v[-1] - v[0])
+
+        return np.clip(corner_value/2.0, 0.0, 1.0)
+
     def step(self, timestep: dm_env.TimeStep) -> np.ndarray:
         """
         Provides robot actions every control timestep. 
@@ -205,13 +240,17 @@ class Agent(BaseAgent):
         ### INFERENCE ###
         obs, invalid_value = self.format_obs(
             force, torque, vel_ef, dist, eu_dist, follow_vector, time_t - self.last_action_step, self.timestep_action)
+        corner_value = self.check_corner(obs.get('follow_vectors_trajectory'))
         print("Observation obtained:", obs)
         obs_array = np.array(list(obs.values()), dtype=np.float32)
         reward = self.calculate_reward(obs_array)
         flag_act = False
         d_t = int(np.round((time_t - self.last_action_step)*10))
         t_a = int(np.round(self.timestep_action*10))
+        act = np.zeros(shape=self._spec.shape, dtype=self._spec.dtype)
         if self.init or d_t >= t_a:
+            if corner_value != 0.0:
+                print(f"Corner detected with value: {corner_value:.2f}")
             print(
                 f"Generating action after [{time_t - self.last_action_step:.2f}] seconds")
             self.last_action_step = time_t
@@ -219,7 +258,7 @@ class Agent(BaseAgent):
             # Predict action using the trained model
             self.action = np.zeros(
                 shape=self._spec.shape, dtype=self._spec.dtype)
-            act, _states = self.model.predict(obs_array, deterministic=True)
+            act, _states = self.model.predict(obs_array[:self.num_observation], deterministic=True)
             self.action[0:7] = act
             self.action[-1] = 0.0
             self.timestep_action = act[-1] if not self.rl_timestep_modifier else np.round(act[-1],1)
@@ -232,7 +271,7 @@ class Agent(BaseAgent):
             mode = 'w'
             self.rewrite = False
         self.save_data(os.path.join(self.data_path, f"panda_traj_{self.name_model}_ts_{self.step_time}.csv"), [
-                       ef_position[0], ef_position[1], ef_position[2], time_t, flag_act], mode)
+                       ef_position[0], ef_position[1], ef_position[2], time_t, flag_act, act[-1], self.timestep_action, corner_value], mode)
         self.save_data(os.path.join(
             self.data_path, f"panda_forces_{self.name_model}_ts_{self.step_time}.csv"), timestep.observation['panda_force'], mode)
         self.save_data(os.path.join(
