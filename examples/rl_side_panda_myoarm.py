@@ -71,10 +71,11 @@ class CustomEnv(gym.Env):
         - Vector formed by step t and t+1 trajectory points (axis X,Y,Z). [16, 17, 18]
         - Time consumed by the execution of the action normalized. [19]
         - How completed has been the execution. [20] 
-        The observation space is a Box with shape (19,) and dtype float32.
+        The observation space is a Box with shape (21,) and dtype float32.
         """
+        self.num_obs = 21
         self.observation_space = Box(
-            low=-np.inf, high=np.inf, shape=(21,), dtype=np.float32)
+            low=-np.inf, high=np.inf, shape=(self.num_obs,), dtype=np.float32)
         # The action space are the Cartesian Velocities (3-translations, 3-rotations) and the time to execute the action (timestep(secs))
         self.lineal_vel = 0.25
         self.angular_vel = 0.25
@@ -93,6 +94,7 @@ class CustomEnv(gym.Env):
         self.max_torque_threshold = 55
         self.prev_eud = None
         self.last_time = time.time()
+        self.time_rl_action = 0.0
 
     def reset(self, seed: int = None, options: dict = None) -> tuple[np.ndarray, dict]:
         """
@@ -103,6 +105,7 @@ class CustomEnv(gym.Env):
         Returns:
             obs (np.ndarray): Initial observation after reset.
         """
+        self.episode_time_counter = 0
         super().reset(seed=seed, options=options)
         print("SB-Side:\tGoing on a new reset...\n")
         # Communicate SB3 loop with Agent loop using sockets
@@ -118,7 +121,7 @@ class CustomEnv(gym.Env):
         print(f"Elapsed time for reset: {time.time() - t:.5f} s")
         self.last_time = time.time()
         print(f"SB-Side:\tObservation received after reset:", obs)
-        return np.array(list(obs[0].values()), dtype=np.float32), {}
+        return np.concatenate([np.atleast_1d(v) for v in obs[0].values()]).astype(np.float32), {}
 
     def format_actions(self, actions: np.ndarray) -> dict:
         """
@@ -202,12 +205,18 @@ class CustomEnv(gym.Env):
         if force_check or torque_check:
             rw_safety = 10.0
 
-        tau_norm = obs[19]
-        rw_duration = 0.5 * quality * tau_norm
+        # tau_norm = obs[19]
+
+
+        # rw_duration = 1.5  * tau_norm
+
+        # Cost of requesting decisions frequently.
+
+        # rw_communication = 2.5 * 0.1 / max(self.time_rl_action, 0.1)
 
         # Calculate total reward
-        total_rw = rw_dist + rw_position_dir + rw_motion_dir + rw_duration - rw_lineal_vel - rw_angular_vel - rw_safety
-
+        # total_rw = rw_dist + rw_position_dir + rw_motion_dir + rw_duration - rw_lineal_vel - rw_angular_vel - rw_safety - rw_communication
+        total_rw = rw_dist + rw_position_dir + rw_motion_dir - rw_lineal_vel - rw_angular_vel - rw_safety
 
         # SAC works better with normalization
         total_rw = np.clip(total_rw, -10.0, 10.0)
@@ -217,8 +226,7 @@ class CustomEnv(gym.Env):
               f"rw_lineal_vel={-rw_lineal_vel:.2f}\n"
               f"rw_angular_vel={-rw_angular_vel:.2f}\n"
               f"rw_position_dir={rw_position_dir:.2f}\n"
-              f"rw_motion_dir={rw_motion_dir:.2f}\n"
-              f"rw_duration={rw_duration:.2f}\n")
+              f"rw_motion_dir={rw_motion_dir:.2f}\n")
         print(f"Generated Reward: [{total_rw:.2f}]")
         return total_rw
 
@@ -245,14 +253,12 @@ class CustomEnv(gym.Env):
             print(
                 f"Episode finished after {self.episode_time_counter:.2f} s\n")
             done = True
-            self.episode_time_counter = 0
         # Check trajectory time limit
         if self.episode_time_counter >= self.max_episode_time:
             print("\n\nSending TRUNCATED to Agent Side")
             print(
                 f"Episode truncated after {self.episode_time_counter:.2f} s\n")
             truncated = True
-            self.episode_time_counter = 0
         return truncated, done
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict]:
@@ -269,6 +275,7 @@ class CustomEnv(gym.Env):
         """
         # Generate actions dict for transmission
         action_dict = self.format_actions(action)
+        self.time_rl_action = action_dict["timestep"]
         # print(action_dict)
         # Get observations dict from agent and send actions dict
         print(f"{datetime.now()}\t| Expected duration of action: ",
@@ -279,18 +286,37 @@ class CustomEnv(gym.Env):
         print("--"*30)
         print(f"Step Elapsed REAL time: {time.time() - self.last_time:.5f} s")
         self.last_time = time.time()
+        truncated, done = False, False
+        reward = 0
+        obs_array = np.zeros(self.num_obs)
+        try:
+            tau_norm = obs.pop('tau_norm')
+            tau_completion_ratio = obs.pop('tau_completion_ratio')
+        except:
+            tau_norm = obs.get('tau_norm')
+            tau_completion_ratio = obs.get('tau_completion_ratio')
+            
         print_obs = list(obs.items())[:]
-        for key, val in print_obs:
-            print(f"{key}: {val:.3f}", end=", ")
         # Convertfrom dict to np.parray (used by sb3)
-        obs_array = np.array(list(obs.values()), dtype=np.float32)
-        # Check end episode conditions
-        truncated, done = self.end_episode(obs_array)
-        # Calculate reward based on observations
-        reward = self.calculate_reward(obs_array)
-        
+        obs_arrays = list(obs.values())
+        obs_array = []
+        for i, col in enumerate(zip(*obs_arrays)):
+            for key, val in print_obs:
+                print(f"{key}: {val[i]:.3f}", end=", ")
+            if i == len(obs_arrays[0])-1 :
+                print(f"tau_norm: {tau_norm:.3f}", end=", ")
+                print(f"tau_completion_ratio: {tau_completion_ratio:.3f}", end=", ")
+            # Check end episode conditions
+            obs_array = list(col)
+            obs_array.append(tau_norm)
+            obs_array.append(tau_completion_ratio)
+            truncated, done = self.end_episode(obs_array)
+            # Calculate reward based on observations
+            reward += self.calculate_reward(obs_array)
+            if truncated or done: break
+        print("Total reward:", reward)
         print("--"*30)
-        return obs_array, reward, done, truncated, {}
+        return obs_array[:self.num_obs], reward, done, truncated, {}
 
     def close(self):
         """
